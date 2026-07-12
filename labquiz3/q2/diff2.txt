@@ -1,0 +1,108 @@
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 122d9ca..5f55d12 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -101,6 +101,7 @@ void            yield(void);
+ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
+ void            procdump(void);
++int             ksignal(int pid, int num);
+ 
+ // swtch.S
+ void            swtch(struct context*, struct context*);
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 22a5401..e0c9c36 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -145,6 +145,7 @@ found:
+   memset(&p->context, 0, sizeof(p->context));
+   p->context.ra = (uint64)forkret;
+   p->context.sp = p->kstack + PGSIZE;
++  p->pause=0;
+ 
+   return p;
+ }
+@@ -169,6 +170,7 @@ freeproc(struct proc *p)
+   p->killed = 0;
+   p->xstate = 0;
+   p->state = UNUSED;
++  p->pause=0;
+ }
+ 
+ // Create a user page table for a given process, with no user memory,
+@@ -440,7 +442,7 @@ scheduler(void)
+     int found = 0;
+     for(p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+-      if(p->state == RUNNABLE) {
++      if((p->state == RUNNABLE) && (p->pause==0)) {
+         // Switch to chosen process.  It is the process's job
+         // to release its lock and then reacquire it
+         // before jumping back to us.
+@@ -598,6 +600,7 @@ kkill(int pid)
+     acquire(&p->lock);
+     if(p->pid == pid){
+       p->killed = 1;
++      p->pause=0;
+       if(p->state == SLEEPING){
+         // Wake process from sleep().
+         p->state = RUNNABLE;
+@@ -688,3 +691,25 @@ procdump(void)
+     printf("\n");
+   }
+ }
++
++int
++ksignal(int pid, int num) {
++  struct proc *p;
++
++  for(p = proc; p < &proc[NPROC]; p++){
++    acquire(&p->lock);
++    if(p->pid == pid){
++      if(num==SIGSTOP) p->pause =1;
++      if(num==SIGCONT) p->pause =0;
++      if(p->state == SLEEPING){
++        // Wake process from sleep().
++        p->state = RUNNABLE;
++      }
++      release(&p->lock);
++      return 0;
++    }
++    release(&p->lock);
++  }
++  
++  return -1;
++}
+\ No newline at end of file
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..b8d1ee3 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -104,4 +104,6 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++
++  int pause;
+ };
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3af8fd5..c41fb1b 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -111,5 +111,16 @@ sys_uptime(void)
+ uint64
+ sys_signal(void)
+ {
++  int pid, num;
++
++  argint(0, &pid);
++  argint(1, &num);
++
++  // Dont forget yield()
++
++  if((num==SIGSTOP) || (num==SIGCONT)) {
++    return ksignal(pid,num);
++  }
+   return -1;
++
+ }

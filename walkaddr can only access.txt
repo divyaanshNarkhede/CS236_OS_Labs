@@ -1,0 +1,70 @@
+walkaddr can only access PTE_U pages not all, so cannot access trampoline page
+
+kalloc to allocate pages in kernel, returns address of the page
+kfree to free the page
+
+use sfence_vma(); to clear TLB after modifying page permissions or anything
+
+r_scause==15 for page fault on accessing read only page for writing
+r_stval() gives the va address causing the the page fault
+PGROUNDDOWN(va) give the base va of the starting page containing original va
+
+8->syscall->usertrap()
+13->Load Page Fault->invalid read
+15->Store Page Fault->write to RO Page
+
+Be careful while returning -1 in uint64 function (gives error)
+
+Always see allocproc() and freeproc() after changing proc.h
+
+If you want a function of proc.c to be visible to others, also define it in defs.h
+
+always check if p!=0 before doing p->.....
+pte && *pte 
+
+struct shm_channel* kaddr;   ----> can use things like this in proc.c to store addr of shm_channel
+
+
+
+struct shmseg {
+    int valid;
+    int refcnt;
+    uint64 kva;
+};
+
+static struct shmseg shm = { .valid = 0, .refcnt = -1, .kva = 0 };
+(can initialize values in a struct like this)
+
+if(p->pidpage)
+    kfree((void*)p->pidpage);
+  p->pidpage = 0;
+  
+  
+proc_freepagetable() in proc.c to free a created page similar to trapframe
+ 
+*(uint64*)p->pidpage = p->pid;
+  
+after acquiring a p->lock u should release for the same process
+  
+kalloc() in kvmmake() to create a master kernel page 
+  
+kalloc() in allocproc() to create process wise page
+gives pa of the page
+
+sys_kmap maps mem at uaddr and sets p->sz = uaddr + PGSIZE
+proc_freepagetable calls uvmfree(pagetable, sz) which unmaps and frees all pages up to sz
+So the shm page physical memory is already freed by uvmfree
+
+Both are mapped above p->sz (at TRAMPOLINE and TRAPFRAME which are near MAXVA), so uvmfree(pagetable, sz) won't even reach them — that's exactly why they need to be explicitly unmapped first, otherwise those PTEs would be left dangling in the page table.
+
+if(p) {
+    if (!holding(&p->lock))
+      acquire(&p->lock);
+    freeproc(p);
+    release(&p->lock);
+  }
+  
+  
+  always release(&p->lock) after allocproc() call
+  
+  Acquire wait_lock to safely check parent pointers and states

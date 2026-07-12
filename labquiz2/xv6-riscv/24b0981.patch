@@ -1,0 +1,644 @@
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 122d9ca..54b4c7c 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -102,6 +102,8 @@ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
+ void            procdump(void);
+ 
++int             kspawn(char*, char**);
++
+ // swtch.S
+ void            swtch(struct context*, struct context*);
+ 
+@@ -169,6 +171,7 @@ int             copyin(pagetable_t, char *, uint64, uint64);
+ int             copyinstr(pagetable_t, char *, uint64, uint64);
+ int             ismapped(pagetable_t, uint64);
+ uint64          vmfault(pagetable_t, uint64, int);
++uint64          vmfault2(pagetable_t, uint64, int);
+ 
+ // plic.c
+ void            plicinit(void);
+diff --git a/kernel/memlayout.h b/kernel/memlayout.h
+index 9bc9424..81da457 100644
+--- a/kernel/memlayout.h
++++ b/kernel/memlayout.h
+@@ -57,3 +57,5 @@
+ //   TRAPFRAME (p->trapframe, used by the trampoline)
+ //   TRAMPOLINE (the same page as in the kernel)
+ #define TRAPFRAME (TRAMPOLINE - PGSIZE)
++
++#define FASTUPTIME_PAGE (TRAPFRAME - PGSIZE)
+diff --git a/kernel/proc.c b/kernel/proc.c
+index a9dd96b..f878870 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -5,6 +5,7 @@
+ #include "spinlock.h"
+ #include "proc.h"
+ #include "defs.h"
++#include "elf.h"
+ 
+ struct cpu cpus[NCPU];
+ 
+@@ -132,6 +133,14 @@ found:
+     return 0;
+   }
+ 
++  // if((p->uptime = (struct timer *)kalloc()) == 0){
++  //   freeproc(p);
++  //   release(&p->lock);
++  //   return 0;
++  // }
++
++
++
+   // An empty user page table.
+   p->pagetable = proc_pagetable(p);
+   if(p->pagetable == 0){
+@@ -145,6 +154,8 @@ found:
+   memset(&p->context, 0, sizeof(p->context));
+   p->context.ra = (uint64)forkret;
+   p->context.sp = p->kstack + PGSIZE;
++  p->k=1;
++
+ 
+   return p;
+ }
+@@ -158,9 +169,15 @@ freeproc(struct proc *p)
+   if(p->trapframe)
+     kfree((void*)p->trapframe);
+   p->trapframe = 0;
++
++  // if(p->timer)
++  //   kfree((void*)p->timer);
++  // p->timer = 0;
++
+   if(p->pagetable)
+     proc_freepagetable(p->pagetable, p->sz);
+   p->pagetable = 0;
++
+   p->sz = 0;
+   p->pid = 0;
+   p->parent = 0;
+@@ -170,6 +187,7 @@ freeproc(struct proc *p)
+   p->xstate = 0;
+   p->state = UNUSED;
+   p->pagefaults = 0;
++  p->k=0;
+ }
+ 
+ // Create a user page table for a given process, with no user memory,
+@@ -203,6 +221,11 @@ proc_pagetable(struct proc *p)
+     return 0;
+   }
+ 
++  // if(mappages(pagetable, FASTUPTIME_PAGE, PGSIZE,
++  //             (uint64)FASTUPTIME_PAGE, PTE_R | PTE_U) < 0){
++  //   return 0;
++  // }
++
+   return pagetable;
+ }
+ 
+@@ -213,6 +236,7 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
+ {
+   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
+   uvmunmap(pagetable, TRAPFRAME, 1, 0);
++  // uvmunmap(pagetable, FASTUPTIME_PAGE, 1, 0);
+   uvmfree(pagetable, sz);
+ }
+ 
+@@ -689,3 +713,216 @@ procdump(void)
+     printf("\n");
+   }
+ }
++
++static int
++loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offset, uint sz)
++{
++  uint i, n;
++  uint64 pa;
++
++  for(i = 0; i < sz; i += PGSIZE){
++    pa = walkaddr(pagetable, va + i);
++    if(pa == 0)
++      panic("loadseg: address should exist");
++    if(sz - i < PGSIZE)
++      n = sz - i;
++    else
++      n = PGSIZE;
++    if(readi(ip, 0, (uint64)pa, offset+i, n) != n)
++      return -1;
++  }
++  
++  return 0;
++}
++
++int flags2perm2(int flags)
++{
++    int perm = 0;
++    if(flags & 0x1)
++      perm = PTE_X;
++    if(flags & 0x2)
++      perm |= PTE_W;
++    return perm;
++}
++
++int
++kspawn(char *path, char **argv)
++{
++  // int i,pid;
++  int i,pid;
++  struct proc *np;
++  struct proc *pr = myproc();
++
++  // Allocate process.
++  if((np = allocproc()) == 0){
++    return -1;
++  }
++
++  // Copy user memory from parent to child.
++  // if(uvmcopy(pr->pagetable, np->pagetable, pr->sz) < 0){
++  //   freeproc(np);
++  //   release(&np->lock);
++  //   return -1;
++  // }
++
++  np->sz = pr->sz;
++
++  // copy saved user registers.
++  *(np->trapframe) = *(pr->trapframe);
++
++  // Cause fork to return 0 in the child.
++  np->trapframe->a0 = 0;
++
++
++  
++
++  // increment reference counts on open file descriptors.
++  for(i = 0; i < NOFILE; i++)
++    if(pr->ofile[i])
++      np->ofile[i] = filedup(pr->ofile[i]);
++  np->cwd = idup(pr->cwd);
++
++
++  safestrcpy(np->name, pr->name, sizeof(pr->name));
++
++  pid = np->pid;
++
++
++  release(&np->lock);
++
++  acquire(&wait_lock);
++  np->parent = pr;
++  release(&wait_lock);
++
++  acquire(&np->lock);
++  np->state = RUNNABLE;
++  release(&np->lock);
++
++  char *s, *last;
++  int off;
++  uint64 argc, sz = 0, sp, ustack[MAXARG], stackbase;
++  struct elfhdr elf;
++  struct inode *ip;
++  struct proghdr ph;
++  pagetable_t pagetable = 0, oldpagetable;
++  struct proc *p = np;
++   
++
++  begin_op();
++
++  // Open the executable file.
++  if((ip = namei(path)) == 0){
++    end_op();
++    return -1;
++  }
++
++
++  ilock(ip);
++
++  // Read the ELF header.
++  if(readi(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf))
++    goto bad;
++
++
++  // Is this really an ELF file?
++  if(elf.magic != ELF_MAGIC)
++    goto bad;
++
++  if((pagetable = proc_pagetable(p)) == 0)
++    goto bad;
++
++  // Load program into memory.
++  for(i=0, off=elf.phoff; i<elf.phnum; i++, off+=sizeof(ph)){
++    if(readi(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph))
++      goto bad;
++    if(ph.type != ELF_PROG_LOAD)
++      continue;
++    if(ph.memsz < ph.filesz)
++      goto bad;
++    if(ph.vaddr + ph.memsz < ph.vaddr)
++      goto bad;
++    if(ph.vaddr % PGSIZE != 0)
++      goto bad;
++    uint64 sz1;
++    if((sz1 = uvmalloc(pagetable, sz, ph.vaddr + ph.memsz, flags2perm2(ph.flags))) == 0)
++      goto bad;
++    sz = sz1;
++    if(loadseg(pagetable, ph.vaddr, ip, ph.off, ph.filesz) < 0)
++      goto bad;
++  }
++  iunlockput(ip);
++  end_op();
++  ip = 0;
++
++  p = np;
++  uint64 oldsz = p->sz;
++
++
++  // Allocate some pages at the next page boundary.
++  // Make the first inaccessible as a stack guard.
++  // Use the rest as the user stack.
++  sz = PGROUNDUP(sz);
++  uint64 sz1;
++  if((sz1 = uvmalloc(pagetable, sz, sz + (USERSTACK+1)*PGSIZE, PTE_W)) == 0)
++    goto bad;
++  sz = sz1;
++  uvmclear(pagetable, sz-(USERSTACK+1)*PGSIZE);
++  sp = sz;
++  stackbase = sp - USERSTACK*PGSIZE;
++
++  // Copy argument strings into new stack, remember their
++  // addresses in ustack[].
++  for(argc = 0; argv[argc]; argc++) {
++    if(argc >= MAXARG)
++      goto bad;
++    sp -= strlen(argv[argc]) + 1;
++    sp -= sp % 16; // riscv sp must be 16-byte aligned
++    if(sp < stackbase)
++      goto bad;
++    if(copyout(pagetable, sp, argv[argc], strlen(argv[argc]) + 1) < 0)
++      goto bad;
++    ustack[argc] = sp;
++  }
++  ustack[argc] = 0;
++
++
++  // push a copy of ustack[], the array of argv[] pointers.
++  sp -= (argc+1) * sizeof(uint64);
++  sp -= sp % 16;
++  if(sp < stackbase)
++    goto bad;
++  if(copyout(pagetable, sp, (char *)ustack, (argc+1)*sizeof(uint64)) < 0)
++    goto bad;
++
++  // a0 and a1 contain arguments to user main(argc, argv)
++  // argc is returned via the system call return
++  // value, which goes in a0.
++  p->trapframe->a1 = sp;
++
++  // Save program name for debugging.
++  for(last=s=path; *s; s++)
++    if(*s == '/')
++      last = s+1;
++  safestrcpy(p->name, last, sizeof(p->name));
++    
++  // Commit to the user image.
++  oldpagetable = p->pagetable;
++  p->pagetable = pagetable;
++  p->sz = sz;
++  p->trapframe->epc = elf.entry;  // initial program counter = ulib.c:start()
++  p->trapframe->sp = sp; // initial stack pointer
++  proc_freepagetable(oldpagetable, oldsz);
++
++  return pid; // this ends up in a0, the first argument to main(argc, argv)
++
++ bad:
++  if(pagetable)
++    proc_freepagetable(pagetable, sz);
++  if(ip){
++    iunlockput(ip);
++    end_op();
++  }
++  return -1;
++}
++
++
+diff --git a/kernel/proc.h b/kernel/proc.h
+index dd020c4..7099097 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -81,6 +81,10 @@ struct trapframe {
+ 
+ enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
+ 
++// struct timer {
++//   uint64 time;
++// };
++
+ // Per-process state
+ struct proc {
+   struct spinlock lock;
+@@ -105,4 +109,8 @@ struct proc {
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
+   uint64 pagefaults;           // Number of page faults
++
++  int k;
++
++  // struct timer *uptime;
+ };
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 5dec3eb..9509f7a 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -103,6 +103,8 @@ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
+ extern uint64 sys_get_pagefaults(void);
+ extern uint64 sys_va2pa(void);
++extern uint64 sys_sbrklazy_size(void);
++extern uint64 sys_spawn(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -130,6 +132,8 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_close]   sys_close,
+ [SYS_get_pagefaults] sys_get_pagefaults,
+ [SYS_va2pa]   sys_va2pa,
++[SYS_sbrklazy_size]   sys_sbrklazy_size,
++[SYS_spawn]   sys_spawn,
+ };
+ 
+ void
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 10701ed..fc41032 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -22,3 +22,6 @@
+ #define SYS_close  21
+ #define SYS_get_pagefaults  22
+ #define SYS_va2pa  23
++
++#define SYS_sbrklazy_size  24
++#define SYS_spawn  25
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 26c5d13..aad2573 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -136,3 +136,58 @@ sys_va2pa(void)
+   // Add page offset
+   return pa + (va % PGSIZE);
+ }
++
++uint64
++sys_sbrklazy_size(void)
++{
++  int k;
++  argint(0, &k);
++  if(k<=0) return -1;
++  myproc()->k=k;
++
++  return 0;
++}
++
++
++uint64
++sys_spawn(void)
++{
++  char path[MAXPATH], *argv[MAXARG];
++  int i;
++  uint64 uargv, uarg;
++
++  argaddr(1, &uargv);
++  if(argstr(0, path, MAXPATH) < 0) {
++    return -1;
++  }
++  memset(argv, 0, sizeof(argv));
++  for(i=0;; i++){
++    if(i >= NELEM(argv)){
++      goto bad;
++    }
++    if(fetchaddr(uargv+sizeof(uint64)*i, (uint64*)&uarg) < 0){
++      goto bad;
++    }
++    if(uarg == 0){
++      argv[i] = 0;
++      break;
++    }
++    argv[i] = kalloc();
++    if(argv[i] == 0)
++      goto bad;
++    if(fetchstr(uarg, argv[i], PGSIZE) < 0)
++      goto bad;
++  }
++
++  int ret= kspawn(path, argv);
++
++  for(i = 0; i < NELEM(argv) && argv[i] != 0; i++)
++    kfree(argv[i]);
++
++  return ret;
++
++ bad:
++  for(i = 0; i < NELEM(argv) && argv[i] != 0; i++)
++    kfree(argv[i]);
++  return -1;
++}
+diff --git a/kernel/trap.c b/kernel/trap.c
+index a41cd69..e63a675 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -68,10 +68,20 @@ usertrap(void)
+     syscall();
+   } else if((which_dev = devintr()) != 0){
+     // ok
+-  } else if((r_scause() == 15 || r_scause() == 13) &&
++  } 
++  else if((r_scause() == 15 || r_scause() == 13) &&
+             vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
+-    // page fault on lazily-allocated page
+-  } else {
++              int k=p->k;
++              k--;
++              for(uint64 addr=PGROUNDDOWN(r_stval())+PGSIZE; addr<p->sz; addr+=PGSIZE) {
++                if(k==0) {
++                  break;
++                }
++                if(vmfault2(p->pagetable, addr, (r_scause() == 13)? 1 : 0)!=0) {k--;}
++              }
++
++  }
++  else {
+     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
+     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+     setkilled(p);
+@@ -81,8 +91,17 @@ usertrap(void)
+     kexit(-1);
+ 
+   // give up the CPU if this is a timer interrupt.
+-  if(which_dev == 2)
++  if(which_dev == 2) {
++    // uint64 num=0;
++    // acquire(&tickslock);
++    // num=ticks;
++    // release(&tickslock);
++
++    // struct timer *uptime=(uint64) FASTUPTIME_PAGE;
++    // uptime->time=num;
++
+     yield();
++  }
+ 
+   prepare_return();
+ 
+diff --git a/kernel/vm.c b/kernel/vm.c
+index 0fa75ac..e44aea3 100644
+--- a/kernel/vm.c
++++ b/kernel/vm.c
+@@ -43,7 +43,9 @@ kvmmake(void)
+ 
+   // map the trampoline for trap entry/exit to
+   // the highest virtual address in the kernel.
+-  kvmmap(kpgtbl, TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
++  kvmmap(kpgtbl, TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X | PTE_W);
++
++  // kvmmap(kpgtbl, TRAPFRAME-PGSIZE, (uint64)timer, PGSIZE, PTE_R | PTE_X);
+ 
+   // allocate and map a kernel stack for each process.
+   proc_mapstacks(kpgtbl);
+@@ -473,6 +475,29 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
+   return mem;
+ }
+ 
++uint64
++vmfault2(pagetable_t pagetable, uint64 va, int read)
++{
++  uint64 mem;
++  struct proc *p = myproc();
++
++  if (va >= p->sz)
++    return 0;
++  va = PGROUNDDOWN(va);
++  if(ismapped(pagetable, va)) {
++    return 0;
++  }
++  mem = (uint64) kalloc();
++  if(mem == 0)
++    return 0;
++  memset((void *) mem, 0, PGSIZE);
++  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
++    kfree((void *)mem);
++    return 0;
++  }
++  return mem;
++}
++
+ int
+ ismapped(pagetable_t pagetable, uint64 va)
+ {
+diff --git a/user/p1a.c b/user/p1a.c
+index 7b68547..46df3be 100644
+--- a/user/p1a.c
++++ b/user/p1a.c
+@@ -19,7 +19,7 @@ main(int argc, char* argv[])
+     exit(1);
+   }
+ 
+-  // sbrklazy_size(k); // Uncomment this line after implementing sbrklazy_size
++  sbrklazy_size(k); // Uncomment this line after implementing sbrklazy_size
+ 
+   char* old_sbrk = (char*)sbrklazy(NUMPAGES * PAGESIZE);
+   printf("Number of pages allocated: %d, k = %d\n", NUMPAGES, k);
+diff --git a/user/p1b.c b/user/p1b.c
+index 720b9e0..6bd10f2 100644
+--- a/user/p1b.c
++++ b/user/p1b.c
+@@ -16,7 +16,7 @@ access_page(char* base, int pg)
+ int
+ main(int argc, char* argv[])
+ {
+-  // sbrklazy_size(4); // Uncomment this line after implementing sbrklazy_size
++  sbrklazy_size(4); // Uncomment this line after implementing sbrklazy_size
+ 
+   char* base = (char*)sbrklazy(NUMPAGES * PAGESIZE);
+ 
+diff --git a/user/p1c.c b/user/p1c.c
+index 2aa834f..e2a2b19 100644
+--- a/user/p1c.c
++++ b/user/p1c.c
+@@ -14,7 +14,7 @@ main(int argc, char* argv[])
+ 
+   ////////////////////////////
+   printf("Accessing %d pages with sbrklazy_size(1)\n", NUMPAGES / 4);
+-  // sbrklazy_size(1); // Uncomment this line after implementing sbrklazy_size
++  sbrklazy_size(1); // Uncomment this line after implementing sbrklazy_size
+ 
+   for (p = old_sbrk; p < old_sbrk + NUMPAGES * PAGESIZE / 4; p += PAGESIZE)
+     *p = 'a';
+@@ -26,7 +26,7 @@ main(int argc, char* argv[])
+ 
+   //////////////////////////////
+   printf("Accessing %d pages with sbrklazy_size(2)\n", NUMPAGES / 4);
+-  // sbrklazy_size(2); // Uncomment this line after implementing sbrklazy_size
++  sbrklazy_size(2); // Uncomment this line after implementing sbrklazy_size
+ 
+   for (; p < old_sbrk + 2 * NUMPAGES * PAGESIZE / 4; p += PAGESIZE)
+     *p = 'b';
+@@ -38,7 +38,7 @@ main(int argc, char* argv[])
+ 
+   ///////////////////////////////
+   printf("Accessing %d pages with sbrklazy_size(4)\n", NUMPAGES / 4);
+-  // sbrklazy_size(4); // Uncomment this line after implementing sbrklazy_size
++  sbrklazy_size(4); // Uncomment this line after implementing sbrklazy_size
+ 
+   for (; p < old_sbrk + 3 * NUMPAGES * PAGESIZE / 4; p += PAGESIZE)
+     *p = 'b';
+@@ -51,7 +51,7 @@ main(int argc, char* argv[])
+ 
+   ////////////////////////////////
+   printf("Accessing %d pages with sbrklazy_size(1)\n", NUMPAGES / 4);
+-  // sbrklazy_size(1); // Uncomment this line after implementing sbrklazy_size
++  sbrklazy_size(1); // Uncomment this line after implementing sbrklazy_size
+ 
+   for (; p < old_sbrk + 4 * NUMPAGES * PAGESIZE / 4; p += PAGESIZE)
+     *p = 'b';
+diff --git a/user/p2a.c b/user/p2a.c
+index dda73b4..e858341 100644
+--- a/user/p2a.c
++++ b/user/p2a.c
+@@ -13,7 +13,7 @@ main(int argc, char* argv[])
+   argv[argc - 1] = 0;
+ 
+   int pid = -1;
+-  // pid = spawn(argv[0], argv); // Uncomment this after implementing spawn
++  pid = spawn(argv[0], argv); // Uncomment this after implementing spawn
+   if (pid <= 0) {
+     printf("Spawn failed\n");
+     exit(pid);
+diff --git a/user/user.h b/user/user.h
+index 9399c16..1c2b987 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -27,6 +27,9 @@ int uptime(void);
+ int get_pagefaults(void);
+ uint64 va2pa(uint64);
+ 
++int sbrklazy_size(int k);
++int spawn(char *path, char **argv);
++
+ // ulib.c
+ int stat(const char*, struct stat*);
+ char* strcpy(char*, const char*);
+diff --git a/user/usys.pl b/user/usys.pl
+index 2709a47..7e5af82 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -44,3 +44,6 @@ entry("pause");
+ entry("uptime");
+ entry("get_pagefaults");
+ entry("va2pa");
++
++entry("sbrklazy_size");
++entry("spawn");

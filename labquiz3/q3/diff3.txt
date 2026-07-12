@@ -1,0 +1,61 @@
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 1059eea..041e50c 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -441,6 +441,15 @@ scheduler(void)
+     intr_on();
+     intr_off();
+ 
++    int min_time=1000000000;
++    for(p = proc; p < &proc[NPROC]; p++) {
++      acquire(&p->lock);
++      if(p->virtual_runtime<min_time) {
++        min_time=p->virtual_runtime;
++      }
++      release(&p->lock);
++    }
++
+     int found = 0;
+     for(p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+@@ -450,6 +459,13 @@ scheduler(void)
+         // before jumping back to us.
+         p->state = RUNNING;
+         c->proc = p;
++
++        int curr;
++        acquire(&tickslock);
++        curr=ticks;
++        release(&tickslock);
++        p->start=curr;
++
+         swtch(&c->context, &p->context);
+ 
+         // Process is done running for now.
+@@ -488,6 +504,14 @@ sched(void)
+   if(intr_get())
+     panic("sched interruptible");
+ 
++  int curr;
++  acquire(&tickslock);
++  curr=ticks;
++  release(&tickslock);
++  p->end=curr;
++
++  p->virtual_runtime+=(p->start-p->end);
++
+   intena = mycpu()->intena;
+   swtch(&p->context, &mycpu()->context);
+   mycpu()->intena = intena;
+diff --git a/kernel/proc.h b/kernel/proc.h
+index 9a5d91e..45971f1 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -105,4 +105,7 @@ struct proc {
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
+   int virtual_runtime;
++
++  int start;
++  int end;
+ };

@@ -1,0 +1,468 @@
+diff --git a/Makefile b/Makefile
+index b262c0a..27c0ea5 100644
+--- a/Makefile
++++ b/Makefile
+@@ -145,9 +145,14 @@ UPROGS=\
+ 	$U/_logstress\
+ 	$U/_forphan\
+ 	$U/_dorphan\
++	$U/_sudo\
++	$U/_whoami\
++	$U/_unsudo\
++	$U/_chmod\
+ 
+-fs.img: mkfs/mkfs README $(UPROGS)
+-	mkfs/mkfs fs.img README $(UPROGS)
++
++fs.img: mkfs/mkfs README $U/file2.txt $(UPROGS)
++	mkfs/mkfs fs.img README $U/file2.txt $(UPROGS)
+ 
+ -include kernel/*.d user/*.d
+ 
+@@ -177,6 +182,9 @@ QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
+ qemu: check-qemu-version $K/kernel fs.img
+ 	$(QEMU) $(QEMUOPTS)
+ 
++qemu-nofs: check-qemu-version $K/kernel
++	$(QEMU) $(QEMUOPTS)
++
+ .gdbinit: .gdbinit.tmpl-riscv
+ 	sed "s/:1234/:$(GDBPORT)/" < $^ > $@
+ 
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 122d9ca..c2d0a5b 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -8,6 +8,8 @@ struct spinlock;
+ struct sleeplock;
+ struct stat;
+ struct superblock;
++// #include "kernel/spinlock.h"
++
+ 
+ // bio.c
+ void            binit(void);
+@@ -33,6 +35,9 @@ void            fileinit(void);
+ int             fileread(struct file*, uint64, int n);
+ int             filestat(struct file*, uint64 addr);
+ int             filewrite(struct file*, uint64, int n);
++void            userfsinit(void);
++int             setmode(int);
++int             getmode(void);
+ 
+ // fs.c
+ void            fsinit(int);
+diff --git a/kernel/file.c b/kernel/file.c
+index 8912b7e..3b28a4b 100644
+--- a/kernel/file.c
++++ b/kernel/file.c
+@@ -19,6 +19,13 @@ struct {
+   struct file file[NFILE];
+ } ftable;
+ 
++struct { 
++  int mode ;
++  struct spinlock lock;
++} user;
++
++
++
+ void
+ fileinit(void)
+ {
+@@ -108,7 +115,7 @@ fileread(struct file *f, uint64 addr, int n)
+ {
+   int r = 0;
+ 
+-  if(f->readable == 0)
++  if(f->readable == 0 )
+     return -1;
+ 
+   if(f->type == FD_PIPE){
+@@ -178,3 +185,21 @@ filewrite(struct file *f, uint64 addr, int n)
+   return ret;
+ }
+ 
++void userfsinit(void) {
++  initlock(&user.lock, "user");
++}
++
++int setmode(int mode) {
++  acquire(&user.lock);
++  user.mode = mode;
++  release(&user.lock);
++  return 0;
++}
++
++int getmode(void) {
++  int mode;
++  acquire(&user.lock);
++  mode = user.mode;
++  release(&user.lock);
++  return mode;
++}
+\ No newline at end of file
+diff --git a/kernel/file.h b/kernel/file.h
+index b076d1d..3a944d0 100644
+--- a/kernel/file.h
++++ b/kernel/file.h
+@@ -13,6 +13,8 @@ struct file {
+ #define minor(dev)  ((dev) & 0xFFFF)
+ #define	mkdev(m,n)  ((uint)((m)<<16| (n)))
+ 
++
++
+ // in-memory copy of an inode
+ struct inode {
+   uint dev;           // Device number
+@@ -20,13 +22,15 @@ struct inode {
+   int ref;            // Reference count
+   struct sleeplock lock; // protects everything below here
+   int valid;          // inode has been read from disk?
+-
++  uint readPriv;      //can normal read?
++  uint writePriv;     //can normal write?
+   short type;         // copy of disk inode
+   short major;
+   short minor;
+   short nlink;
+   uint size;
+   uint addrs[NDIRECT+1];
++  // char pad[56];
+ };
+ 
+ // map major device number to device functions.
+diff --git a/kernel/fs.c b/kernel/fs.c
+index 9274678..1df1175 100644
+--- a/kernel/fs.c
++++ b/kernel/fs.c
+@@ -234,6 +234,8 @@ iupdate(struct inode *ip)
+   dip->type = ip->type;
+   dip->major = ip->major;
+   dip->minor = ip->minor;
++  dip->readPriv = ip->readPriv;
++  dip->writePriv = ip->writePriv;
+   dip->nlink = ip->nlink;
+   dip->size = ip->size;
+   memmove(dip->addrs, ip->addrs, sizeof(ip->addrs));
+@@ -307,6 +309,8 @@ ilock(struct inode *ip)
+     ip->type = dip->type;
+     ip->major = dip->major;
+     ip->minor = dip->minor;
++    ip->readPriv = dip->readPriv;
++    ip->writePriv = dip->writePriv;
+     ip->nlink = dip->nlink;
+     ip->size = dip->size;
+     memmove(ip->addrs, dip->addrs, sizeof(ip->addrs));
+@@ -483,6 +487,8 @@ stati(struct inode *ip, struct stat *st)
+   st->dev = ip->dev;
+   st->ino = ip->inum;
+   st->type = ip->type;
++  st->readPriv = ip->readPriv;
++  st->writePriv = ip->writePriv;
+   st->nlink = ip->nlink;
+   st->size = ip->size;
+ }
+@@ -496,6 +502,10 @@ readi(struct inode *ip, int user_dst, uint64 dst, uint off, uint n)
+ {
+   uint tot, m;
+   struct buf *bp;
++  int mode = getmode();
++
++  if(mode && (ip->readPriv == 0))
++    return -1;
+ 
+   if(off > ip->size || off + n < off)
+     return 0;
+@@ -531,6 +541,11 @@ writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
+   uint tot, m;
+   struct buf *bp;
+ 
++  int mode = getmode();
++  if(mode && (ip->writePriv == 0))
++    return -1;
++
++
+   if(off > ip->size || off + n < off)
+     return -1;
+   if(off + n > MAXFILE*BSIZE)
+diff --git a/kernel/fs.h b/kernel/fs.h
+index 18d0dd0..c3d4fa7 100644
+--- a/kernel/fs.h
++++ b/kernel/fs.h
+@@ -34,8 +34,11 @@ struct dinode {
+   short major;          // Major device number (T_DEVICE only)
+   short minor;          // Minor device number (T_DEVICE only)
+   short nlink;          // Number of links to inode in file system
++  uint readPriv;        //can normal read?
++  uint writePriv;       //can normal write?
+   uint size;            // Size of file (bytes)
+   uint addrs[NDIRECT+1];   // Data block addresses
++  char pad[56];
+ };
+ 
+ // Inodes per block.
+diff --git a/kernel/main.c b/kernel/main.c
+index f0d3171..7c4b6af 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -27,6 +27,7 @@ main()
+     binit();         // buffer cache
+     iinit();         // inode table
+     fileinit();      // file table
++    userfsinit();
+     virtio_disk_init(); // emulated hard disk
+     userinit();      // first user process
+     __sync_synchronize();
+@@ -39,6 +40,7 @@ main()
+     kvminithart();    // turn on paging
+     trapinithart();   // install kernel trap vector
+     plicinithart();   // ask PLIC for device interrupts
++
+   }
+ 
+   scheduler();        
+diff --git a/kernel/stat.h b/kernel/stat.h
+index 19543af..d4102ce 100644
+--- a/kernel/stat.h
++++ b/kernel/stat.h
+@@ -7,5 +7,7 @@ struct stat {
+   uint ino;    // Inode number
+   short type;  // Type of file
+   short nlink; // Number of links to file
++  uint readPriv; //can normal read?
++  uint writePriv; //can normal write?
+   uint64 size; // Size of file in bytes
+ };
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 076d965..7966105 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -101,6 +101,9 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_setmode(void);
++extern uint64 sys_getmode(void);
++extern uint64 sys_setPriv(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -126,6 +129,9 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_setmode] sys_setmode,
++[SYS_getmode] sys_getmode,
++[SYS_setPriv] sys_setPriv,
+ };
+ 
+ void
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 3dd926d..d947fae 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,6 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_setmode 22
++#define SYS_getmode 23
++#define SYS_setPriv 24
+diff --git a/kernel/sysfile.c b/kernel/sysfile.c
+index d8234ce..31fa218 100644
+--- a/kernel/sysfile.c
++++ b/kernel/sysfile.c
+@@ -503,3 +503,54 @@ sys_pipe(void)
+   }
+   return 0;
+ }
++
++uint64 sys_setmode(void) {
++  int mode;
++  argint(0, &mode);
++  if(mode != 0 && mode != 1)
++    return -1;
++  setmode(mode);
++  return 0;
++}
++
++uint64 sys_getmode(void) {
++  int mode;
++  mode = getmode();
++  return mode;
++}
++
++uint64 sys_setPriv(void) {
++  int privType, privValue;
++  void* nameaddr = 0;
++  // struct file *f;
++  argaddr(0, (uint64*)&nameaddr);
++  if(nameaddr == 0)
++    return 0;
++  char name[MAXPATH];
++  if(fetchstr((uint64)nameaddr, name, MAXPATH) < 0)
++    return 0;
++  
++  struct inode *ip = namei(name);
++
++  argint(1, &privType);
++  argint(2, &privValue);
++  if(privType != 0 && privType != 1)
++    return 0;
++  if(privValue != 0 && privValue != 1)
++    return 0;
++  
++  if(ip == 0)
++    return 0;
++
++  begin_op();
++  ilock(ip);
++  if(privType == 0)
++    ip->readPriv = privValue;
++  else
++    ip->writePriv = privValue;
++  iupdate(ip);
++  iunlockput(ip);
++  end_op();
++
++  return 1;
++}
+\ No newline at end of file
+diff --git a/user/chmod.c b/user/chmod.c
+new file mode 100644
+index 0000000..7a587ba
+--- /dev/null
++++ b/user/chmod.c
+@@ -0,0 +1,25 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "kernel/fcntl.h"
++#include "user/user.h"
++
++int main(int argc, char *argv[])
++{  
++    if(argc != 4){
++        fprintf(2, "Usage: %s <file> <mode> <perm>\n", argv[0]);
++        exit(1);
++    }
++    int mode = -1;
++    int perm = atoi(argv[3]);
++    if(argv[2][0] == 'r' ){
++        mode =0;
++    }
++    if(argv[2][0] == 'w' ){
++        mode =1;
++    }
++
++    if( setPriv(argv[1], mode, perm))
++        printf("set priv success\n");
++    else
++        printf("set priv failed\n");
++}
+\ No newline at end of file
+diff --git a/user/file2.txt b/user/file2.txt
+new file mode 100644
+index 0000000..a2c9140
+--- /dev/null
++++ b/user/file2.txt
+@@ -0,0 +1 @@
++Hello my name is vishwa
+diff --git a/user/ls.c b/user/ls.c
+index da78748..cbb46f4 100644
+--- a/user/ls.c
++++ b/user/ls.c
+@@ -46,7 +46,7 @@ ls(char *path)
+   switch(st.type){
+   case T_DEVICE:
+   case T_FILE:
+-    printf("%s %d %d %d\n", fmtname(path), st.type, st.ino, (int) st.size);
++    printf("%d %d %s %d %d %d\n", st.readPriv, st.writePriv, fmtname(path), st.type, st.ino, (int) st.size);
+     break;
+ 
+   case T_DIR:
+@@ -66,7 +66,7 @@ ls(char *path)
+         printf("ls: cannot stat %s\n", buf);
+         continue;
+       }
+-      printf("%s %d %d %d\n", fmtname(buf), st.type, st.ino, (int) st.size);
++      printf("%d %d %s %d %d %d\n", st.readPriv, st.writePriv, fmtname(buf), st.type, st.ino, (int) st.size);
+     }
+     break;
+   }
+diff --git a/user/sudo.c b/user/sudo.c
+new file mode 100644
+index 0000000..b1a7733
+--- /dev/null
++++ b/user/sudo.c
+@@ -0,0 +1,10 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "kernel/fcntl.h"
++#include "user/user.h"
++
++int main(int argc, char *argv[])
++{
++    setmode(0);
++}
++
+diff --git a/user/unsudo.c b/user/unsudo.c
+new file mode 100644
+index 0000000..1c70f57
+--- /dev/null
++++ b/user/unsudo.c
+@@ -0,0 +1,9 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "kernel/fcntl.h"
++#include "user/user.h"
++
++int main(int argc, char *argv[])
++{
++    setmode(1);
++}
+\ No newline at end of file
+diff --git a/user/user.h b/user/user.h
+index ac84de9..79bce3f 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -24,6 +24,9 @@ int getpid(void);
+ char* sys_sbrk(int,int);
+ int pause(int);
+ int uptime(void);
++int setmode(int);
++int getmode(void);
++int setPriv(const char *path, int privType, int privValue);
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+diff --git a/user/usys.pl b/user/usys.pl
+index c5d4c3a..af9e48c 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -42,3 +42,6 @@ entry("getpid");
+ entry("sbrk");
+ entry("pause");
+ entry("uptime");
++entry("setmode");
++entry("getmode");
++entry("setPriv");
+\ No newline at end of file
+diff --git a/user/whoami.c b/user/whoami.c
+new file mode 100644
+index 0000000..6c74332
+--- /dev/null
++++ b/user/whoami.c
+@@ -0,0 +1,11 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "kernel/fcntl.h"
++#include "user/user.h"
++
++int main(int argc, char *argv[])
++{
++    int mode = getmode();
++    printf("Current mode: %d\n", mode);
++
++}
+\ No newline at end of file

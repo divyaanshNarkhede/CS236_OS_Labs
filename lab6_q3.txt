@@ -1,0 +1,79 @@
+in proc.c :
+
+	in freeproc() :
+	
+		if(p->kpage){
+		    uvmunmap(p->pagetable, TRAPFRAME-PGSIZE, 1, 0);
+		    kfree((void*)p->kpage);
+		}
+		p->kpage = 0;
+		p->iskmap=0;
+		
+in sysproc.c :
+	
+	uint64
+	sys_kmap(void)
+	{
+	  struct proc* p=myproc();
+	  void * add=kalloc();
+	  memset(add, 0, PGSIZE);
+	  p->iskmap=1;
+	  p->kpage=(struct shm_channel*)add;
+	  if(mappages(p->pagetable, TRAPFRAME-PGSIZE, PGSIZE,
+		      (uint64)p->kpage, PTE_R | PTE_U | PTE_W) < 0){
+	    kfree(add);
+	    uvmfree(p->pagetable, 0);
+	    return 0;
+	  }
+	  return TRAPFRAME-PGSIZE;
+
+	}
+	
+
+in trap.c :
+	in usertrap() :
+		in if(which_dev==2) :
+		      struct proc* p =myproc();
+		      if(p->iskmap) {
+			struct shm_channel *sh = (struct shm_channel *) p->kpage;
+
+			if(sh->u_ready==1 && sh->u_ack==0) {
+			  uint64 result=0;
+			  if(sh->u_cmd==CMD_ECHO) {
+			    result=42;
+			  }
+			  else if(sh->u_cmd==CMD_GETPID){
+			    result=p->pid;
+			  }
+			  else if(sh->u_cmd==CMD_GETPPID){
+			    if(p->parent) result=p->parent->pid;
+			    else result=0;
+			  }
+			  else if(sh->u_cmd==CMD_UPTIME){
+			    acquire(&tickslock);
+			    result = ticks;
+			    release(&tickslock);
+			  }
+			  else if(sh->u_cmd==CMD_PROC_COUNT){
+			    int cnt=0;
+			    struct proc* pp;
+			    for(pp=proc;pp<&proc[NPROC];pp++) {
+			      if(pp->state!=UNUSED) {
+				cnt++;
+			      }
+			    }
+			    result = cnt;
+			  }
+			  sh->k_res=result;
+			  sh->k_ready=1;
+			  sh->u_ack=1;
+			}
+		      }
+		      
+in proc.h:
+	in struct proc:
+		struct shm_channel* kpage;
+  		int iskmap;
+  		
+  		
+  	extern struct proc proc[NPROC];

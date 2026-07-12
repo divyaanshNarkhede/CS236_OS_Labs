@@ -1,0 +1,138 @@
+diff --git a/kernel/console.c b/kernel/console.c
+index 7935ea5..150fc05 100644
+--- a/kernel/console.c
++++ b/kernel/console.c
+@@ -168,7 +168,9 @@ consoleintr(int c)
+     // add a console shortcut to invoke trapdump() to 
+     // print out the interrupt counts for each device.
+     //
+-
++    case C('I'):
++      trapdump();
++      break;
+ 
+ 
+     //
+@@ -178,7 +180,9 @@ consoleintr(int c)
+     // add a console shortcut to invoke e1000_status() to 
+     // print out the e1000 device status.
+     //
+-
++    case C('N'):
++      e1000_status();
++      break;
+ 
+ 
+   default:
+diff --git a/kernel/e1000.c b/kernel/e1000.c
+index 9dcfebb..ca00a8d 100644
+--- a/kernel/e1000.c
++++ b/kernel/e1000.c
+@@ -144,7 +144,23 @@ e1000_transmit(char *buf, int len)
+   // return -1 on failure (e.g., there is no descriptor available)
+   // so that the caller knows to free buf.
+   //
+-  
++  acquire(&e1000_lock);
++  int idx=CURR_TX_IDX;
++  if(TX_DONE(tx_ring,idx)==0) {
++    release(&e1000_lock);
++    return -1;
++  }
++  if(tx_ring[idx].addr!=0) {
++    kfree((void *)tx_ring[idx].addr);
++  }
++  tx_ring[idx].addr=(uint64)buf;
++  tx_ring[idx].length=len;
++  tx_ring[idx].cmd=TX_CMD_FLAGS;
++  tx_ring[idx].status=TX_SEND;
++  CURR_TX_IDX = NEXT_TX_IDX(idx, TX_RING_SIZE);
++
++  release(&e1000_lock);
++
+   return 0;
+ }
+ 
+@@ -169,6 +185,15 @@ e1000_recv(void)
+     //
+     // add more code here
+     //
++    uint64 addr=rx_ring[idx].addr;
++    int len=rx_ring[idx].length;
++    net_rx((char *)addr,len);
++    char* buf=kalloc();
++    rx_ring[idx].addr=(uint64)buf;
++    rx_ring[idx].status=RX_CLEAR;
++    CURR_RX_IDX=idx;
++    idx=NEXT_RX_IDX(idx,RX_RING_SIZE);
++
+   }
+ 
+ }
+@@ -201,7 +226,10 @@ e1000_status(void)
+   //
+   // print syntax
+   // printf("\nLink %s, Speed %dMbps, %s duplex\n", ..)
+-
+-
++  uint32 status=regs[E1000_STATUS];
++  char* link=upstatus(status);
++  int speed=speed(status);
++  char* dup=duplex(status);
++  printf("\nLink %s, Speed %dMbps, %s duplex\n", link, speed, dup);
+ 
+ }
+diff --git a/kernel/trap.c b/kernel/trap.c
+index 5e1c1c4..365bb57 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -210,10 +210,13 @@ devintr()
+     // update trap_stat with the appropriate trap type.
+     //
+     if(irq == UART0_IRQ){
++      trap_stat.uart_trap++;
+       uartintr();
+     } else if(irq == VIRTIO0_IRQ){
++      trap_stat.virtio_disk_trap++;
+       virtio_disk_intr();
+     } else if(irq == E1000_IRQ){
++      trap_stat.e1000_trap++;
+       e1000_intr();
+     } else if(irq){
+       printf("unexpected interrupt irq=%d\n", irq);
+@@ -228,6 +231,7 @@ devintr()
+     return 1;
+   } else if(scause == 0x8000000000000005L){
+     // timer interrupt.
++    trap_stat.clock_trap++;
+     clockintr();
+     return 2;
+   } else {
+diff --git a/kernel/uart.c b/kernel/uart.c
+index a943f85..57f1afc 100644
+--- a/kernel/uart.c
++++ b/kernel/uart.c
+@@ -161,11 +161,19 @@ uartintr(void)
+     // intercept "!" and send "echo Hello World " to the console
+     // instead of the "!" character.
+     //
+-    
+-
+-
+     if(c == -1)
+       break;
+-    consoleintr(c);
++    
++    int found=0;
++    if(c==33) {
++      found=1;
++      char *str = "echo Hello World\n"; 
++      for(int i = 0; str[i] != '\0'; i++) {
++        c=str[i];
++        consoleintr(c);
++      } 
++    }
++  
++    if(!found) consoleintr(c);
+   }
+ }
